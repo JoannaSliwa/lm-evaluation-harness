@@ -1,0 +1,25 @@
+tag:
+  - multiple_choice
+task: hellaswag_training
+dataset_path: arrow  
+dataset_kwargs:
+  data_files:
+    train:      /Users/joanna/.cache/huggingface/datasets/hellaswag_null_90_splits/train/data-00000-of-00001.arrow
+    validation: /Users/joanna/.cache/huggingface/datasets/hellaswag_null_90_splits/validation/data-00000-of-00001.arrow
+  trust_remote_code: true
+training_split:   train
+validation_split: validation
+output_type: multiple_choice
+process_docs: !function utils.process_docs
+doc_to_text: "{{query}}"
+doc_to_target: "{{label}}"
+doc_to_choice: "choices"
+metric_list:
+  - metric: acc
+    aggregation: mean
+    higher_is_better: true
+  - metric: acc_norm
+    aggregation: mean
+    higher_is_better: true
+metadata:
+  version: 1.0

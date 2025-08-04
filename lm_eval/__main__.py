@@ -7,6 +7,16 @@ from functools import partial
 from pathlib import Path
 from typing import Union
 
+from lm_eval import evaluator, utils
+from lm_eval.evaluator import request_caching_arg_to_dict
+from lm_eval.loggers import EvaluationTracker, WandbLogger
+from lm_eval.tasks import TaskManager
+from lm_eval.utils import (
+    handle_non_serializable,
+    make_table,
+    simple_parse_args_string,
+)
+
 
 def try_parse_json(value: str) -> Union[str, dict, None]:
     if value is None:
@@ -78,7 +88,7 @@ def setup_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--tasks",
         "-t",
-        default=None,
+        default='ai2_arc',
         type=str,
         metavar="task1,task2",
         help="Comma-separated list of task names or task groupings to evaluate on.\nTo get full list of tasks, use one of the commands `lm-eval --tasks {{list_groups,list_subtasks,list_tags,list}}` to list out all available names for task groupings; only (sub)tasks; tags; or all of the above",
@@ -86,7 +96,7 @@ def setup_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--model_args",
         "-a",
-        default="",
+        default="pretrained=meta-llama/Meta-Llama-3.1-8B",
         type=try_parse_json,
         help="""Comma separated string or JSON formatted arguments for model, e.g. `pretrained=EleutherAI/pythia-160m,dtype=float32` or '{"pretrained":"EleutherAI/pythia-160m","dtype":"float32"}'""",
     )
@@ -94,7 +104,7 @@ def setup_parser() -> argparse.ArgumentParser:
         "--num_fewshot",
         "-f",
         type=int,
-        default=None,
+        default=0,
         metavar="N",
         help="Number of examples in few-shot context",
     )
@@ -102,7 +112,7 @@ def setup_parser() -> argparse.ArgumentParser:
         "--batch_size",
         "-b",
         type=str,
-        default=1,
+        default=8,
         metavar="auto|auto:N|N",
         help="Acceptable values are 'auto', 'auto:N' or N, where N is an integer. Default 1.",
     )
@@ -116,7 +126,7 @@ def setup_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--device",
         type=str,
-        default=None,
+        default='mps',
         help="Device to use (e.g. cuda, cuda:0, cpu).",
     )
     parser.add_argument(
@@ -304,17 +314,6 @@ def cli_evaluate(args: Union[argparse.Namespace, None] = None) -> None:
         parser = setup_parser()
         args = parse_eval_args(parser)
 
-    # defer loading `lm_eval` submodules for faster CLI load
-    from lm_eval import evaluator, utils
-    from lm_eval.evaluator import request_caching_arg_to_dict
-    from lm_eval.loggers import EvaluationTracker, WandbLogger
-    from lm_eval.tasks import TaskManager
-    from lm_eval.utils import (
-        handle_non_serializable,
-        make_table,
-        simple_parse_args_string,
-    )
-
     if args.wandb_args:
         wandb_args_dict = simple_parse_args_string(args.wandb_args)
         wandb_config_args_dict = simple_parse_args_string(args.wandb_config_args)
@@ -433,15 +432,10 @@ def cli_evaluate(args: Union[argparse.Namespace, None] = None) -> None:
         # because it's already been determined based on the prior env var before launching our
         # script--`datasets` gets imported by lm_eval internally before these lines can update the env.
         import datasets
-        from packaging.version import parse as vparse
 
-        if vparse(datasets.__version__) < vparse("4.0.0"):
-            datasets.config.HF_DATASETS_TRUST_REMOTE_CODE = True
+        datasets.config.HF_DATASETS_TRUST_REMOTE_CODE = True
 
-        if isinstance(args.model_args, dict):
-            args.model_args["trust_remote_code"] = True
-        else:
-            args.model_args = args.model_args + ",trust_remote_code=True"
+        args.model_args = args.model_args + ",trust_remote_code=True"
     (
         eval_logger.info(f"Selected Tasks: {task_names}")
         if eval_logger.getEffectiveLevel() >= logging.INFO

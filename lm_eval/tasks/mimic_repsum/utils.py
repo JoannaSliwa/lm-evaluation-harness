@@ -15,9 +15,7 @@ try:
 
 except (ModuleNotFoundError, ImportError):
     raise ModuleNotFoundError(
-        "Please install evaluation metrics via pip install evaluate bert-score "
-        "rouge_score>=0.1.2 nltk absl-py radgraph"
-        "git+https://github.com/google-research/bleurt.git"
+        "Please install evaluation metrics via pip install evaluate and pip install bert-score",
     )
 except Exception as e:
     raise RuntimeError(

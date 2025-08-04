@@ -1,5 +1,6 @@
 import copy
 import gc
+import inspect
 import logging
 import os
 from importlib.metadata import version
@@ -9,7 +10,6 @@ from queue import Empty
 from time import sleep
 from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Tuple, Union
 
-import jinja2
 from more_itertools import distribute
 from packaging.version import parse as parse_version
 from tqdm import tqdm
@@ -21,7 +21,6 @@ from lm_eval.models.utils import (
     Collator,
     configure_pad_token,
     handle_stop_sequences,
-    postprocess_generated_text,
     undistribute,
 )
 from lm_eval.utils import (
@@ -32,7 +31,7 @@ from lm_eval.utils import (
 
 try:
     import ray
-    from vllm import LLM, SamplingParams, TokensPrompt
+    from vllm import LLM, SamplingParams
     from vllm.lora.request import LoRARequest
     from vllm.transformers_utils.tokenizer import get_tokenizer
     from vllm.utils import get_open_port
@@ -78,7 +77,7 @@ def _vllm_mp_worker(
     try:
         llm = LLM(**model_args)
         res = llm.generate(
-            [TokensPrompt(prompt_token_ids=request) for request in requests],
+            prompt_token_ids=requests,
             sampling_params=sampling_params,
             lora_request=lora_request,
         )
@@ -130,14 +129,10 @@ class VLLM(TemplateLM):
         max_model_len: int = None,
         seed: int = 1234,
         gpu_memory_utilization: float = 0.9,
+        device: str = "cuda",
         data_parallel_size: int = 1,
         lora_local_path: str = None,
-        # VLLM: enable thinking tags in the prompt.
-        enable_thinking: bool = True,
-        chat_template_args: Optional[dict] = None,
-        # End marker for thinking tags - splits to get response after this token (if provided).
-        think_end_token: Optional[str] = None,
-        max_lora_rank: int = 16,
+        enable_thinking: bool = False,
         **kwargs,
     ):
         super().__init__()
@@ -151,8 +146,6 @@ class VLLM(TemplateLM):
         assert max_length is None or max_model_len is None, (
             "Either max_length or max_model_len may be provided, but not both"
         )
-        kwargs.pop("device", None)
-        self.think_end_token = think_end_token
         self.V1 = os.environ.get("VLLM_USE_V1", "1") != "0"
         self._max_length = max_model_len if max_model_len is not None else max_length
         self.tensor_parallel_size = int(tensor_parallel_size)
@@ -172,8 +165,7 @@ class VLLM(TemplateLM):
             "swap_space": int(swap_space),
             "quantization": quantization,
             "seed": int(seed),
-            "enable_lora": True if lora_local_path else False,
-            "max_lora_rank": int(max_lora_rank),
+            "device": str(device),
         }
         self.model_args.update(kwargs)
         self.batch_size = (
@@ -208,10 +200,7 @@ class VLLM(TemplateLM):
             add_bos_token=add_bos_token,
         )
         self.tokenizer = configure_pad_token(self.tokenizer, model_config=self._config)
-        self.chat_template_args = chat_template_args or {}
-        self.enable_thinking = self.chat_template_args.pop(
-            "enable_thinking", enable_thinking
-        )
+        self.enable_thinking = enable_thinking
         self.add_bos_token = add_bos_token
         if "gemma" in pretrained.lower():
             self.add_bos_token = True
@@ -238,6 +227,13 @@ class VLLM(TemplateLM):
                     model_config = engine_args.create_model_config()
 
                     kwargs_resolve_hf_chat_template["model_config"] = model_config
+
+            # https://github.com/vllm-project/vllm/pull/18259
+            if (
+                "trsut_remote_code"
+                in inspect.signature(resolve_hf_chat_template).parameters
+            ):
+                kwargs_resolve_hf_chat_template["trsut_remote_code"] = trust_remote_code
             else:
                 kwargs_resolve_hf_chat_template["trust_remote_code"] = trust_remote_code
 
@@ -304,29 +300,14 @@ class VLLM(TemplateLM):
         """
         Method to apply a chat template to a list of chat history between user and model.
         """
-        try:
-            chat_templated = self.tokenizer.apply_chat_template(
-                chat_history,
-                tokenize=False,
-                add_generation_prompt=add_generation_prompt,
-                continue_final_message=not add_generation_prompt,
-                chat_template=self.hf_chat_template,
-                enable_thinking=self.enable_thinking,
-                **self.chat_template_args,
-            )
-        except jinja2.exceptions.TemplateError:
-            eval_logger.warning(
-                "Failed to apply chat template. removing the system role in chat history."
-            )
-            chat_templated = self.tokenizer.apply_chat_template(
-                [msg for msg in chat_history if msg["role"] != "system"],
-                tokenize=False,
-                add_generation_prompt=add_generation_prompt,
-                continue_final_message=not add_generation_prompt,
-                chat_template=self.hf_chat_template,
-                enable_thinking=self.enable_thinking,
-                **self.chat_template_args,
-            )
+        chat_templated = self.tokenizer.apply_chat_template(
+            chat_history,
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+            continue_final_message=not add_generation_prompt,
+            chat_template=self.hf_chat_template,
+            enable_thinking=self.enable_thinking,
+        )
 
         return chat_templated
 
@@ -387,7 +368,7 @@ class VLLM(TemplateLM):
             ):
                 llm = LLM(**model_args)
                 return llm.generate(
-                    [TokensPrompt(prompt_token_ids=request) for request in requests],
+                    prompt_token_ids=requests,
                     sampling_params=sampling_params,
                     lora_request=lora_request,
                 )
@@ -476,7 +457,7 @@ class VLLM(TemplateLM):
 
         else:
             outputs = self.model.generate(
-                [TokensPrompt(prompt_token_ids=request) for request in requests],
+                prompt_token_ids=requests,
                 sampling_params=sampling_params,
                 use_tqdm=True if self.batch_size == "auto" else False,
                 lora_request=self.lora_request,
@@ -632,11 +613,11 @@ class VLLM(TemplateLM):
 
             # cache generations
             for output, context in zip(cont, context):
-                generated_text: str = output.outputs[0].text
+                generated_text = output.outputs[0].text
                 # use secondary stop seqs to cut off should-have-been-stopped content post-hoc
-                generated_text = postprocess_generated_text(
-                    generated_text, until, self.think_end_token
-                )
+                for term in until:
+                    if len(term) > 0:
+                        generated_text = generated_text.split(term)[0]
                 res.append(generated_text)
                 self.cache_hook.add_partial(
                     "generate_until", (context, gen_kwargs), generated_text
